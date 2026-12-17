@@ -1,0 +1,17 @@
+# Istio Gateway API infrastructure ConfigMap for kind:
+# Forces the auto-provisioned Gateway Service to use NodePort 30080
+# (mapped by kind-config.yaml to 127.0.0.1:18080) instead of LoadBalancer <pending>.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gw-nodeport-options
+  namespace: demo-app
+data:
+  service: |
+    spec:
+      type: NodePort
+      ports:
+        - name: http
+          port: 80
+          targetPort: 80
+          nodePort: 30080

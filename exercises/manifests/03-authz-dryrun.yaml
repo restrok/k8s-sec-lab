@@ -1,0 +1,21 @@
+# Preview / Audit mode first! (Analogous to Cloud Armor preview:true / AWS WAF Count)
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: backend-rbac
+  namespace: demo-app
+  annotations:
+    istio.io/dry-run: "true"
+spec:
+  selector:
+    matchLabels:
+      app: backend
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals: ["cluster.local/ns/demo-app/sa/default"]
+      to:
+        - operation:
+            methods: ["GET"]
+            paths: ["/"]

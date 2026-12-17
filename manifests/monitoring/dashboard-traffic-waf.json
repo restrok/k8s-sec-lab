@@ -1,0 +1,103 @@
+{
+  "id": null,
+  "uid": "k8s-sec-lab-waf",
+  "title": "Platform Security: Traffic, Policy & Access Logs",
+  "tags": ["istio", "security", "waf", "loki"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": { "from": "now-30m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Istio Requests Total by Response Code (reporter=destination)",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (response_code, destination_workload) (rate(istio_requests_total{reporter=\"destination\"}[1m]))",
+          "legendFormat": "{{destination_workload}} [{{response_code}}]"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "403 RBAC / Policy Denies by Source -> Destination",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (source_workload, destination_workload) (rate(istio_requests_total{reporter=\"destination\",response_code=\"403\"}[1m]))",
+          "legendFormat": "{{source_workload}} -> {{destination_workload}} (403)"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Envoy JSON Access Log Volume (Logging-Gap Monitor)",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 8 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (namespace, pod) (rate({container=\"istio-proxy\"} |= \"response_code\" [1m]))",
+          "legendFormat": "{{namespace}}/{{pod}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "logs",
+      "title": "Envoy 403 / rbac_access_denied Logs (Enforced Policy Blocks)",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 14 },
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": true,
+        "enableLogDetails": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{container=\"istio-proxy\"} |~ \"rbac_access_denied|\\\"response_code\\\":\\\"?403\\\"?\""
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "logs",
+      "title": "Dry-Run / Preview Policy Audit Logs (shadow_denied — WAF Preview Analog)",
+      "datasource": { "type": "loki", "uid": "loki" },
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 14 },
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": true,
+        "enableLogDetails": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{container=\"istio-proxy\"} |= \"shadow_engine_result\" | json | shadow_engine_result=\"denied\""
+        }
+      ]
+    }
+  ]
+}

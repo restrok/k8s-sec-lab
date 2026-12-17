@@ -1,0 +1,25 @@
+# Kind configuration for k8s-sec-lab
+# 1 control-plane + 1 worker, CNI disabled so Cilium handles networking & NetworkPolicy.
+# Host ports 18080/18443 map to NodePorts 30080/30443 so we NEVER collide with
+# host services already listening on 80, 443, 8080, 8085, or 8001.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: sec-lab
+networking:
+  disableDefaultCNI: true
+  podSubnet: "10.244.0.0/16"
+  serviceSubnet: "10.96.0.0/12"
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
+  - role: worker
+    image: kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
+    extraPortMappings:
+      - containerPort: 30080
+        hostPort: 18080
+        listenAddress: "0.0.0.0"
+        protocol: TCP
+      - containerPort: 30443
+        hostPort: 18443
+        listenAddress: "0.0.0.0"
+        protocol: TCP

@@ -1,0 +1,53 @@
+name: Security & Manifest Validation
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  validate:
+    name: Secret Scan, IaC Lint & Script Syntax
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan for leaked secrets (Gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Validate shell scripts syntax
+        run: |
+          for f in scripts/*.sh; do
+            bash -n "$f"
+          done
+
+      - name: Validate JSON and YAML manifests
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 -m json.tool manifests/monitoring/dashboard-traffic-waf.json >/dev/null
+          python3 - <<'PY'
+          import glob, yaml
+          for path in sorted(glob.glob("**/*.yaml", recursive=True)):
+              with open(path) as f:
+                  list(yaml.safe_load_all(f))
+          print("All YAML files valid.")
+          PY
+
+      - name: Trivy IaC & misconfiguration scan (advisory)
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          scan-type: "config"
+          scan-ref: "."
+          format: "table"
+          exit-code: "0"
+          severity: "HIGH,CRITICAL"

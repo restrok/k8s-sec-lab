@@ -1,0 +1,51 @@
+# Replace <YOUR_GITHUB_REPO_URL> with your fork/repo URL before applying!
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: sec-baseline-nonprod
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/<YOUR_USER>/k8s-sec-lab.git
+    targetRevision: main
+    path: manifests/argocd/non-prod
+  destination:
+    server: https://kubernetes.default.svc
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      jsonPointers:
+        - /spec/replicas
+  syncPolicy:
+    # non-prod: automated drift correction (selfHeal)
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - ServerSideApply=true
+      - SkipDryRunOnMissingResource=true
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: sec-baseline-prod
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/<YOUR_USER>/k8s-sec-lab.git
+    targetRevision: main
+    path: manifests/argocd/prod
+  destination:
+    server: https://kubernetes.default.svc
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      jsonPointers:
+        - /spec/replicas
+  syncPolicy:
+    # prod: NO automated sync! Requires explicit engineer review + manual approval gate in ArgoCD
+    syncOptions:
+      - ServerSideApply=true
+      - SkipDryRunOnMissingResource=true

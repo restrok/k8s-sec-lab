@@ -1,0 +1,9 @@
+.bin/
+.kubeconfig
+*.kubeconfig
+.secrets/
+*.pem
+*.key
+*.jwt
+jwks.json
+exercises/my-*.yaml

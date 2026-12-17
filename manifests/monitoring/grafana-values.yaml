@@ -1,0 +1,102 @@
+persistence:
+  enabled: false
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    memory: 384Mi
+
+datasources:
+  datasources.yaml:
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        type: prometheus
+        uid: prometheus
+        url: http://prometheus-server.monitoring.svc.cluster.local:80
+        access: proxy
+        isDefault: true
+      - name: Loki
+        type: loki
+        uid: loki
+        url: http://loki.monitoring.svc.cluster.local:3100
+        access: proxy
+
+dashboardProviders:
+  dashboardproviders.yaml:
+    apiVersion: 1
+    providers:
+      - name: "sec-lab"
+        orgId: 1
+        folder: "Platform Security"
+        type: file
+        disableDeletion: false
+        editable: true
+        options:
+          path: /var/lib/grafana/dashboards/sec-lab
+
+dashboardsConfigMaps:
+  sec-lab: "sec-lab-dashboard"
+
+alerting:
+  rules.yaml:
+    apiVersion: 1
+    groups:
+      - orgId: 1
+        name: platform-security-alerts
+        folder: Platform Security
+        interval: 30s
+        rules:
+          - uid: sec-lab-403-spike
+            title: High 403 RBAC Denied Rate (Policy Block or False Positive)
+            condition: C
+            data:
+              - refId: A
+                relativeTimeRange: { from: 120, to: 0 }
+                datasourceUid: prometheus
+                model:
+                  expr: 'sum(rate(istio_requests_total{reporter="destination",response_code="403"}[2m]))'
+                  instant: true
+              - refId: C
+                datasourceUid: "__expr__"
+                model:
+                  type: threshold
+                  expression: A
+                  conditions:
+                    - evaluator:
+                        type: gt
+                        params: [0.05]
+            noDataState: OK
+            execErrState: OK
+            for: 30s
+            annotations:
+              summary: "Spike in Envoy 403 rbac_access_denied responses"
+              description: "Check Loki panel for false positives before keeping policy enforced."
+          - uid: sec-lab-log-gap
+            title: Access Log Gap Detected (Zero Envoy Requests Logged)
+            condition: C
+            data:
+              - refId: A
+                relativeTimeRange: { from: 300, to: 0 }
+                datasourceUid: loki
+                model:
+                  expr: 'sum(count_over_time({container="istio-proxy"} |= "response_code" [5m]))'
+                  instant: true
+                  queryType: instant
+              - refId: C
+                datasourceUid: "__expr__"
+                model:
+                  type: threshold
+                  expression: A
+                  conditions:
+                    - evaluator:
+                        type: lt
+                        params: [1]
+            noDataState: Alerting
+            execErrState: OK
+            for: 1m
+            annotations:
+              summary: "No Envoy JSON access logs arrived in Loki in the last 5m"
+              description: "Verify Alloy DaemonSet and Istio MeshConfig.accessLogFile=/dev/stdout."
