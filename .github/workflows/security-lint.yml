@@ -33,7 +33,7 @@ jobs:
 
       - name: Validate JSON and YAML manifests
         run: |
-          python3 -m pip install --quiet pyyaml
+          sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml >/dev/null
           python3 -m json.tool manifests/monitoring/dashboard-traffic-waf.json >/dev/null
           python3 - <<'PY'
           import glob, yaml
@@ -44,7 +44,7 @@ jobs:
           PY
 
       - name: Trivy IaC & misconfiguration scan (advisory)
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: "config"
           scan-ref: "."
