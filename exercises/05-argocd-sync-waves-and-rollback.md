@@ -1,48 +1,49 @@
 # Exercise 05 — ArgoCD Sync Waves, Environment Gates & GitOps Rollback
 
-**Contexto Platform Security (GitOps & Gates):**
-El puesto pide:
-> *"GitOps with ArgoCD, and CI/CD with approvals and environment gates."*
-> *"Roll out a baseline in non-production (Week 6), with a production rollout plan (Week 8), and write clear change plans with rollback."*
+**Platform Security Context (GitOps & Environment Gates):**
+Security baselines should roll out through GitOps with clear promotion gates: automated drift correction in `non-prod` (with `dry-run` rules first) and explicit human approval gates in `prod` (enforced rules), backed by clean Git-based rollbacks.
 
-En `manifests/argocd/` ya tenés dos entornos listos para observar:
-- `non-prod/`: `sync-wave` `-2` (Namespace), `-1` (NetworkPolicy), `0` (Deployment + Service), `1` (AuthorizationPolicy en `dry-run: "true"`), y en ArgoCD con `automated.selfHeal: true`.
-- `prod/`: misma secuencia de `sync-wave`, pero `AuthorizationPolicy` **enforced** y **sin `automated:`** en el `Application` (manual sync / approval gate!).
+In `manifests/argocd/`, two environments are modeled:
+* `non-prod/`: `sync-wave` `-2` (`Namespace`) → `-1` (`NetworkPolicy` allowing DNS `:53` and `istiod:15012` so new sidecars can bootstrap mTLS/xDS!) → `0` (`Deployment` + `Service`) → `1` (`AuthorizationPolicy` with `istio.io/dry-run: "true"`), synced with `automated.selfHeal: true`.
+* `prod/`: identical `sync-wave` ordering, with `AuthorizationPolicy` **enforced** and **no `automated:` sync** (manual approval gate in ArgoCD).
 
 ---
 
-## Paso 1 — Inicializar tu repo Git (o subirlo a un repo tuyo)
-Para que ArgoCD sincronice desde Git:
-1. Subí este directorio `~/k8s-sec-lab` a un repo GitHub tuyo (público o privado).
-2. Abrí `exercises/manifests/05-argocd-apps.yaml` y reemplazá `<YOUR_USER>` por tu usuario.
-3. Abrí la UI de ArgoCD en una terminal aparte:
+## Step 1 — Push to GitHub & Open ArgoCD UI
+1. Push this repository to your GitHub account (public, or private using a read-only GitHub App / Deploy Key / PAT in ArgoCD).
+2. Copy `exercises/manifests/05-argocd-apps.yaml` to `exercises/my-05-argocd-apps.yaml` and replace `<YOUR_USER>` with your GitHub username.
+3. Open ArgoCD UI in another terminal:
    ```bash
-   make pf-argocd
-   # UI: http://127.0.0.1:18081  (usuario: admin, pass: make passwords)
+   make passwords
+   make pf-argocd   # http://<HOST_IP>:18081 (user: admin)
    ```
-4. Aplicá las dos `Application`:
+4. Apply both ArgoCD `Application` resources:
    ```bash
-   kubectl apply -f exercises/manifests/05-argocd-apps.yaml
+   kubectl apply -f exercises/my-05-argocd-apps.yaml
    ```
 
 ---
 
-## Tu Desafío
-1. **Observar Sync Waves:** Mirá en la UI de ArgoCD cómo en `sec-baseline-nonprod` se crean en orden `-2 → -1 → 0 → 1` (¿por qué es crítico en seguridad que `NetworkPolicy` wave `-1` exista *antes* de que el `Deployment` wave `0` levante pods?).
-2. **Probar `ignoreDifferences` vs `selfHeal: true`:**
-   * Borrá manualmente la `AuthorizationPolicy` o el `NetworkPolicy` en `gitops-nonprod`:
+## Your Challenge
+1. **Inspect Sync Waves:** In ArgoCD UI, watch `sec-baseline-nonprod` apply `-2 → -1 → 0 → 1`.
+   * *Why does `NetworkPolicy` (wave `-1`) also need egress to `istio-system` (`app: istiod`, TCP `15012`)?* Because when the pod starts in wave `0`, its native `istio-proxy` sidecar must reach `istiod` for xDS config and mTLS certificate signing—otherwise it hangs at `Init:1/2`!
+2. **Test `selfHeal: true` vs `ignoreDifferences`:**
+   * Delete the security policy manually in `gitops-nonprod` and watch ArgoCD self-heal it within seconds:
      ```bash
      kubectl -n gitops-nonprod delete authorizationpolicy echo-api-policy
+     kubectl -n gitops-nonprod get authorizationpolicy -w
      ```
-     Observá cómo `selfHeal: true` la recrea automáticamente en segundos.
-   * Ahora escalá el Deployment manualmente a 2 réplicas:
+   * Scale the Deployment manually to 2 replicas (simulating an HPA):
      ```bash
      kubectl -n gitops-nonprod scale deploy/echo-api --replicas=2
      ```
-     ¿Por qué ArgoCD **NO** lo vuelve a 1? (Mirar `ignoreDifferences` en `/spec/replicas` — típico cuando convive con HPA!).
-3. **Environment Gate en `prod`:**
-   * Hacé un cambio en `manifests/argocd/prod/stack.yaml` (ej. agregá un path o cambiá el texto a `gitops-prod-v2`), commiteá y pusheá a Git.
-   * Refrescá en ArgoCD: `sec-baseline-prod` debe quedar en estado **`OutOfSync`** sin aplicarse solo hasta que un humano apruebe el `Sync`!
-4. **Rollback limpio vía Git:**
-   * En vez de usar `argocd app rollback` (que choca si después reactivás `auto-sync`), hacé `git revert HEAD && git push` y verificá cómo ArgoCD converge al estado anterior sano.
-   * **Pregunta de entrevista:** ¿Por qué `ServerSideApply=true` y `SkipDryRunOnMissingResource=true` importan cuando mezclás CRDs de Gateway API / Istio con tus apps?
+     Notice ArgoCD **keeps** 2 replicas and stays `Synced` because `ignoreDifferences` ignores `/spec/replicas`.
+3. **Production Approval Gate:**
+   * In ArgoCD UI, verify `sec-baseline-prod` stays `OutOfSync` until you explicitly click **SYNC → SYNCHRONIZE**.
+4. **Clean GitOps Rollback:**
+   * Change `gitops-nonprod-v1` → `gitops-nonprod-v2` in `manifests/argocd/non-prod/stack.yaml`, commit, and `git push`. Wait for ArgoCD to sync `v2`.
+   * Roll back cleanly via Git (preserving full audit history):
+     ```bash
+     git revert HEAD --no-edit && git push
+     ```
+   * *Why do `ServerSideApply=true` and `SkipDryRunOnMissingResource=true` matter?* They prevent dry-run/field-manager failures when mixing apps with custom CRDs (Istio, Gateway API) or large manifests.

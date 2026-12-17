@@ -1,72 +1,78 @@
-# Exercise 03 — Istio AuthorizationPolicy (Preview → Enforce), Path Normalization & JWT
+# Exercise 03 — Istio AuthorizationPolicy (`Preview` → `Enforce`), Path Normalization & JWT
 
-**Contexto Platform Security (WAF Preview → Enforce & JWT):**
-El JD dice literalmente:
-> *"Review the WAF rule sets against real traffic and move the safe ones from preview to enforced."*
-> *"Close access-log gaps ... and deliver a traffic and WAF dashboard with alerts (Grafana, Loki, Prometheus)."*
-
-En este ejercicio vas a practicar exactamente ese ciclo usando:
-1. **`istio.io/dry-run: "true"`** (modo *Preview/Count*: no bloquea, pero loguea `shadow_denied` en Loki).
-2. **`DECODE_AND_MERGE_SLASHES`** (ya configurado en `istio-operator.yaml` para evitar bypasses tipo `//admin` o `/admin/../`).
-3. **`RequestAuthentication` + `AuthorizationPolicy` con JWT** (generado localmente sin levantar un Keycloak pesado).
+**Platform Security Context (WAF Preview → Enforce & JWT):**
+This mirrors the core edge/mesh hardening workflow:
+1. Roll out rules in **Preview / Audit mode (`istio.io/dry-run: "true"`)**—analogous to Cloud Armor `preview: true` or AWS WAF `Count` mode—so legitimate traffic still gets `200 OK` while denied matches are logged as `"shadow_engine_result": "denied"` in Loki/Grafana.
+2. Query aggregated logs in Loki/Grafana to spot false positives (e.g., `/healthz`), then enforce (`403 rbac_access_denied`).
+3. Verify path normalization (`DECODE_AND_MERGE_SLASHES` in `istio-operator.yaml`) stops `//admin` and `/admin/..//admin` bypasses.
+4. Enforce JWT validation (`RequestAuthentication` + `AuthorizationPolicy`) without modifying application code.
 
 ---
 
-## Parte A — Modo Preview (`dry-run`) → Analizar falsos positivos en Loki → `Enforce`
+## Part A — Preview Mode (`dry-run`) → Loki/Grafana Review → `Enforce`
 
-1. Aplicá la política en **modo preview** (`istio.io/dry-run: "true"`):
+1. Open Grafana in another terminal (`make passwords`, then `make pf-grafana` → `http://<HOST_IP>:13000`) and navigate to **Dashboards → Platform Security → Platform Security: Traffic, Policy & Access Logs**.
+2. Apply the policy in **Preview mode** (`istio.io/dry-run: "true"`):
    ```bash
    kubectl apply -f exercises/manifests/03-authz-dryrun.yaml
+   sleep 2
    ```
-2. Generá tráfico "legítimo" y "no permitido" desde `frontend`:
+3. Send both allowed (`GET /`) and would-be-denied (`POST /`, `GET /admin`) requests:
    ```bash
-   # Permitido (GET /):
    kubectl -n demo-app exec deploy/frontend -c frontend -- wget -qO- http://backend.demo-app.svc.cluster.local/
-   # Violaría la regla (POST / y GET /admin):
    kubectl -n demo-app exec deploy/frontend -c frontend -- wget -qO- --post-data="x=1" http://backend.demo-app.svc.cluster.local/
    kubectl -n demo-app exec deploy/frontend -c frontend -- wget -qO- http://backend.demo-app.svc.cluster.local/admin
    ```
-   **Observá:** Todavía devuelven `200 OK` porque está en `dry-run`!
-3. Abrí Grafana (`make pf-grafana` → `http://127.0.0.1:13000`, `make passwords`) y mirá el panel **"Dry-Run / Preview Policy Audit Logs (shadow_denied)"** en el dashboard *Platform Security: Traffic, Policy & Access Logs* (o mirá `kubectl -n demo-app logs deploy/backend -c istio-proxy --tail=10`).
-   Deberías ver el evento marcado por Envoy (`shadow_denied` / `response_details`) sin haber tirado el servicio abajo.
-
-### Tu Desafío (Parte A)
-1. Quitá la anotación `istio.io/dry-run: "true"` (pasá la política a **Enforce**) y volvé a correr los `wget` de arriba.
-   * Confirmá que `GET /` sigue dando `200`, mientras `POST /` y `GET /admin` ahora devuelven `403 Forbidden` (`RBAC: access denied`).
-2. Probá un **intento de path-traversal / normalization bypass**:
+   All three return `200 OK`! Inspect Envoy logs (`shadow_engine_result: "denied"`) and Grafana's **Dry-Run / Preview Policy Audit Logs** panel:
    ```bash
-   kubectl -n demo-app exec deploy/frontend -c frontend -- wget -S -O- "http://backend.demo-app.svc.cluster.local//admin" 2>&1 | head -n 10
-   kubectl -n demo-app exec deploy/frontend -c frontend -- wget -S -O- "http://backend.demo-app.svc.cluster.local/admin/..//admin" 2>&1 | head -n 10
+   kubectl -n demo-app logs deploy/backend -c istio-proxy --tail=4 | grep '^{' | jq '{method, path, response_code, shadow_engine_result}'
    ```
-   ¿Qué pasa gracias a `DECODE_AND_MERGE_SLASHES`? Verificá los `403` tanto en la gráfica de Prometheus (`istio_requests_total`) como en Loki (`rbac_access_denied`).
-3. Suponé que `/healthz` en realidad era un **falso positivo** que la regla bloqueó y un probe lo necesita: actualizá tu `AuthorizationPolicy` para permitir `GET /healthz` también.
+
+### Your Challenge (Part A)
+1. Copy `exercises/manifests/03-authz-dryrun.yaml` to `exercises/my-03-authz.yaml`, remove the `istio.io/dry-run: "true"` annotation (**Enforce** mode), replace the dry-run policy, and re-run the requests:
+   ```bash
+   kubectl delete -f exercises/manifests/03-authz-dryrun.yaml
+   kubectl apply -f exercises/my-03-authz.yaml
+   sleep 2
+   ```
+   * Confirm `GET /` returns `200`, while `POST /` and `GET /admin` return `403 Forbidden` (`rbac_access_denied`).
+2. Test **path normalization bypasses**:
+   ```bash
+   kubectl -n demo-app exec deploy/frontend -c frontend -- wget -S -O- "http://backend.demo-app.svc.cluster.local//admin" 2>&1 | head -n 6
+   kubectl -n demo-app exec deploy/frontend -c frontend -- wget -S -O- "http://backend.demo-app.svc.cluster.local/admin/..//admin" 2>&1 | head -n 6
+   ```
+   Confirm `DECODE_AND_MERGE_SLASHES` catches both (`403`), and run an aggregated top-N query in **Grafana → Explore → Loki**:
+   ```logql
+   topk(10, sum by (method, path, response_code_details) (count_over_time({container="istio-proxy"} |= "rbac_access_denied" | json [15m])))
+   ```
+3. **False positive fix:** Suppose an app team reports `/healthz` was blocked. Add `"/healthz"` to allowed `GET` paths in `exercises/my-03-authz.yaml` and verify `/healthz` returns `200` while `/admin` remains `403`.
 
 ---
 
-## Parte B — Autenticación JWT (`RequestAuthentication` + `AuthorizationPolicy`)
+## Part B — JWT Enforcement (`RequestAuthentication` + `AuthorizationPolicy`)
 
-1. Generá un par de claves RSA, un `jwks.json` y un JWT válido localmente:
+1. Generate a local RSA keypair, `jwks.json`, and signed RS256 test JWT:
    ```bash
    ./scripts/gen-jwt.sh
    ```
-2. **Tu Desafío (Parte B):**
-   * Creá un recurso `RequestAuthentication` en `demo-app` apuntando a `app: backend` con `issuer: "https://sec-lab.local"` y `jwks:` pegando el JSON de `.secrets/jwt/jwks.json`.
-   * Actualizá tu `AuthorizationPolicy` para exigir `requestPrincipals: ["*"]` (o `["https://sec-lab.local/*"]`) en `/admin`.
-   * Verificá:
-     - `GET /admin` **sin** header `Authorization: Bearer ...` → `403`
-     - `GET /admin` **con** token inválido (`Bearer abc.def.ghi`) → `401` (rechazado por `RequestAuthentication` antes de Authz!)
-     - `GET /admin` **con** el token de `.secrets/jwt/token.jwt` → `200 OK`!
+2. **Your Challenge (Part B):**
+   * Create `exercises/my-03-jwt.yaml` with a `RequestAuthentication` targeting `app: backend`, `issuer: "https://sec-lab.local"`, and the inline contents of `.secrets/jwt/jwks.json`.
+   * Remember the classic Istio trap: `RequestAuthentication` **only rejects invalid tokens (`401`)**—it still allows requests with **no** token unless `AuthorizationPolicy` requires `requestPrincipals`!
+   * Add a second rule to `exercises/my-03-authz.yaml` allowing `GET /admin` when `requestPrincipals: ["https://sec-lab.local/*"]`.
+   * Verify all three outcomes:
+     * No token → **`403 Forbidden`**
+     * Invalid token (`Bearer abc.def.ghi`) → **`401 Unauthorized`**
+     * Valid token (`$(cat .secrets/jwt/token.jwt)`) → **`200 OK`**
 
 ---
 
-## Limpieza antes del siguiente ejercicio
+## Cleanup Before Exercise 04
 ```bash
-kubectl delete -f exercises/manifests/03-authz-dryrun.yaml
-# y borrá tu RequestAuthentication / AuthorizationPolicy editada si hace falta
+kubectl delete --ignore-not-found -f exercises/my-03-jwt.yaml -f exercises/my-03-authz.yaml -f exercises/manifests/03-authz-dryrun.yaml
 ```
 
 <details>
-<summary>Pistas y solución de referencia para Parte B</summary>
+<summary>Hints & Reference Solution for Part B (open only after trying)</summary>
 
 ```yaml
 apiVersion: security.istio.io/v1
@@ -81,9 +87,9 @@ spec:
   jwtRules:
     - issuer: "https://sec-lab.local"
       jwks: |
-        <PEGAR CONTENIDO DE .secrets/jwt/jwks.json>
+        <PASTE .secrets/jwt/jwks.json INDENTED 8 SPACES>
 ```
-Y en `AuthorizationPolicy`:
+And add to `AuthorizationPolicy` `rules:`:
 ```yaml
     - from:
         - source:

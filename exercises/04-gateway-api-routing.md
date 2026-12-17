@@ -1,48 +1,45 @@
 # Exercise 04 — Kubernetes Gateway API (`Gateway` + `HTTPRoute`) backed by Istio
 
-**Contexto entrevista:**
-El puesto pide explícitamente *"Hands-on with Istio or another service mesh, the Kubernetes Gateway API and nginx ingress"*.
-En GKE/EKS modernos se está migrando de `Ingress` (anotaciones propietarias de nginx/ALB/GCE) a **Kubernetes Gateway API** (`GatewayClass`, `Gateway`, `HTTPRoute`), porque separa roles: **Platform/Security** controla el `Gateway` (listeners, TLS, WAF/Authz), y los **equipos de producto** controlan sus `HTTPRoute`.
+**Platform Security Context:**
+Modern GKE and EKS clusters are migrating from vendor-annotated `Ingress` resources to **Kubernetes Gateway API** (`GatewayClass`, `Gateway`, `HTTPRoute`), separating responsibilities: **Platform/Security** owns the `Gateway` (listeners, TLS, route namespace policies, edge WAF/Authz), while **application teams** own `HTTPRoute`s.
 
 ---
 
-## El gotcha de `kind` con Gateway API
-Cuando creás un `Gateway` con `gatewayClassName: istio`, Istio crea automáticamente un Deployment y un `Service` tipo `LoadBalancer`. En `kind` sin cloud controller, ese `Service` queda en `<pending>` para siempre.
-Para que funcione sin tocar tus puertos del homelab (`80/443/8080`), ya mapeamos `127.0.0.1:18080 -> NodePort 30080` en `kind-config.yaml`.
-
-1. Aplicá el ConfigMap de infraestructura que le indica a Istio usar `NodePort 30080`:
-   ```bash
-   kubectl apply -f exercises/manifests/04-gateway-nodeport-cm.yaml
-   ```
-
----
-
-## Tu Desafío
-Escribí un manifiesto `exercises/my-04-gateway.yaml` en el namespace `demo-app` que cree:
-
-1. Un recurso **`Gateway`** (`gateway.networking.k8s.io/v1`):
-   * `name: sec-lab-gateway`
-   * `gatewayClassName: istio`
-   * `infrastructure.parametersRef` apuntando al ConfigMap `gw-nodeport-options` (`group: ""`, `kind: ConfigMap`, `name: gw-nodeport-options`)
-   * `listeners`: HTTP en puerto `80`, `protocol: HTTP`, permitiendo rutas del mismo namespace (`Same`).
-2. Un recurso **`HTTPRoute`** (`gateway.networking.k8s.io/v1`):
-   * `parentRefs` apuntando a `sec-lab-gateway`
-   * Enrutando `/api` (PathPrefix `/api`) y `/` hacia el Service `frontend` en el puerto `80`.
-   * **Opcional avanzado:** Agregá otra regla que haga match con `headers: [name: X-Env, value: canary]` o redirija `/legacy` con `RequestRedirect` `301`.
-
-### Verificación desde tu máquina host (puerto seguro `18080`)
+## The `kind` Gotcha with Gateway API
+When you create a `Gateway` with `gatewayClassName: istio`, Istio provisions a Deployment and a `LoadBalancer` Service. On `kind` without a cloud load-balancer controller, `LoadBalancer` stays `<pending>`.
+To keep host ports clean (`18080` → `NodePort 30080`), apply the infrastructure ConfigMap first:
 ```bash
-kubectl -n demo-app get gateway sec-lab-gateway
-kubectl -n demo-app get svc sec-lab-gateway-istio
+kubectl apply -f exercises/manifests/04-gateway-nodeport-cm.yaml
+```
+
+---
+
+## Your Challenge
+Write `exercises/my-04-gateway.yaml` in namespace `demo-app` containing (`apiVersion: gateway.networking.k8s.io/v1`):
+
+1. A **`Gateway`** named `sec-lab-gateway`:
+   * `gatewayClassName: istio`
+   * `infrastructure.parametersRef` pointing to `gw-nodeport-options` (`group: ""`, `kind: ConfigMap`, `name: gw-nodeport-options`)
+   * `listeners`: HTTP on port `80`, `protocol: HTTP`, with `allowedRoutes.namespaces.from: Same`
+2. An **`HTTPRoute`** (`api-and-root`) attached to `sec-lab-gateway` routing `/api` and `/` (`PathPrefix`) to Service `frontend` on port `80`.
+3. **Advanced Bonus:** Add a second `HTTPRoute` (`legacy-route`) matching `/legacy` **only when** header `X-Env: canary` is present, returning a `RequestRedirect` `301` to `/`.
+
+### Verify From Host or LAN
+```bash
+kubectl apply --dry-run=server -f exercises/my-04-gateway.yaml
+kubectl apply -f exercises/my-04-gateway.yaml
+sleep 5
+kubectl -n demo-app get gateway,httproute,pods,svc
 curl -i http://127.0.0.1:18080/
 curl -i http://127.0.0.1:18080/api/
+curl -i -H "X-Env: canary" http://127.0.0.1:18080/legacy
 ```
-Luego abrí Grafana y confirmá que **las métricas `istio_requests_total` y los logs JSON del pod `sec-lab-gateway-istio-*` aparecen en Loki**!
+*(Notice why `frontend`'s nginx config in `manifests/demo/workloads.yaml` uses `proxy_http_version 1.1;`: nginx defaults to `HTTP/1.0` for `proxy_pass`, which Envoy rejects with `426 Upgrade Required`!).*
 
-> **Bonus Seguridad (Edge Policy):** ¿Podés aplicar una `AuthorizationPolicy` directamente sobre el `Gateway` usando `targetRefs` (`kind: Gateway`, `group: gateway.networking.k8s.io`, `name: sec-lab-gateway`) en vez de `selector.matchLabels`? ¡Probalo bloqueando `User-Agent` o un header específico en el borde!
+Check Grafana to confirm both Prometheus `istio_requests_total` metrics and Loki JSON logs from `sec-lab-gateway-istio-*` appear!
 
 <details>
-<summary>Pistas y solución de referencia</summary>
+<summary>Hints & Reference Solution (open only after trying)</summary>
 
 ```yaml
 apiVersion: gateway.networking.k8s.io/v1
@@ -68,7 +65,7 @@ spec:
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
-  name: frontend-route
+  name: api-and-root
   namespace: demo-app
 spec:
   parentRefs:
@@ -77,9 +74,36 @@ spec:
     - matches:
         - path:
             type: PathPrefix
+            value: /api
+        - path:
+            type: PathPrefix
             value: /
       backendRefs:
         - name: frontend
           port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: legacy-route
+  namespace: demo-app
+spec:
+  parentRefs:
+    - name: sec-lab-gateway
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /legacy
+          headers:
+            - name: X-Env
+              value: canary
+      filters:
+        - type: RequestRedirect
+          requestRedirect:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /
+            statusCode: 301
 ```
 </details>
